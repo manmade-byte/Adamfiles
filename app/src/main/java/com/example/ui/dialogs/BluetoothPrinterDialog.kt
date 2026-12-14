@@ -255,6 +255,7 @@ fun BluetoothPrinterDialog(
                                     val transportLabel = when (currentStatus.transport) {
                                         PrinterTransport.WIFI_DIRECT -> "Wi-Fi Direct"
                                         PrinterTransport.WIFI_LAN -> "Wi-Fi LAN"
+                                        PrinterTransport.OFFICE_IPP -> "Wi-Fi A4 printer"
                                         PrinterTransport.BLUETOOTH_BLE -> "BLE GATT"
                                         PrinterTransport.BLUETOOTH_SPP -> "Bluetooth SPP"
                                     }
@@ -478,7 +479,7 @@ fun BluetoothPrinterDialog(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = if (showLanSection) "▼ Hide Network (Wi-Fi) Printer Option" else "► Alternative: Network (Wi-Fi) Printer IP Setup",
+                        text = if (showLanSection) "▼ Hide Wi-Fi Printer" else "► Wi-Fi Printer (HP / office printer): connect by IP address",
                         fontSize = 10.sp,
                         color = TextDarkSecondary,
                         fontWeight = FontWeight.SemiBold
@@ -486,7 +487,7 @@ fun BluetoothPrinterDialog(
                 }
 
                     if (showLanSection) {
-                        var networkIpInput by remember { mutableStateOf("192.168.1.100") }
+                        var networkIpInput by remember { mutableStateOf(printerManager.lastNetworkAddress() ?: "192.168.0.193") }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -495,7 +496,7 @@ fun BluetoothPrinterDialog(
                             OutlinedTextField(
                                 value = networkIpInput,
                                 onValueChange = { networkIpInput = it },
-                                label = { Text("LAN IP (Port 9100)", fontSize = 9.sp) },
+                                label = { Text("Printer IP address", fontSize = 9.sp) },
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedTextColor = TextDarkPrimary,
                                     unfocusedTextColor = TextDarkPrimary,
@@ -514,7 +515,7 @@ fun BluetoothPrinterDialog(
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 modifier = Modifier.testTag("connect_network_printer_btn")
                             ) {
-                                Text("CONNECT LAN", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                Text("CONNECT", fontSize = 10.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }

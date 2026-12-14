@@ -315,6 +315,8 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
             repository.seedInitialDataIfEmpty(sessionManager)
             syncService.performFullSync()
         }
+        // Reconnect to the last used printer so Test Print / auto-print work straight away.
+        bluetoothPrinterManager.restoreLastPrinter(application)
     }
 
     fun triggerCatalogSync(forceRefresh: Boolean = false) {
@@ -1126,12 +1128,15 @@ class PosViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (item != null) {
+            // Retail products have no hire price: ring them up at the retail price.
+            val isHireScan = item.hirePrice > 0.0
             val newCartItem = CartItem(
                 itemId = item.id,
                 name = item.name,
-                hirePrice = item.hirePrice,
+                hirePrice = if (isHireScan) item.hirePrice else item.retailPrice,
                 selectedSize = item.availableSizes.split(",").firstOrNull()?.trim() ?: "M",
                 imageResName = item.imageResName,
+                itemType = if (isHireScan) "Hire" else "Retail",
                 customImageUri = item.customImageUri
             )
             val newState = _uiState.value.copy(cartItems = _uiState.value.cartItems + newCartItem)
