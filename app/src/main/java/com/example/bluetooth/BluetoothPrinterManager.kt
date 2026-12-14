@@ -35,7 +35,8 @@ enum class PrinterTransport {
     BLUETOOTH_SPP,
     BLUETOOTH_BLE,
     WIFI_DIRECT,
-    WIFI_LAN
+    WIFI_LAN,
+    OFFICE_IPP // Ordinary Wi-Fi office printer (HP / AirPrint / Mopria) printed directly over IPP
 }
 
 data class BluetoothPrinterDevice(
@@ -102,6 +103,40 @@ class BluetoothPrinterManager(
     val autoPrintOnPayment: StateFlow<Boolean> = _autoPrintOnPayment.asStateFlow()
 
     private val managerScope = CoroutineScope(Dispatchers.IO)
+
+    private val appContext: Context? = context?.applicationContext
+    private val printerPrefs by lazy { appContext?.getSharedPreferences("elbe_printer_prefs", Context.MODE_PRIVATE) }
+
+    /** Remembers the last printer so the till reconnects to it by itself after a restart. */
+    private fun rememberPrinter(kind: String, address: String, name: String) {
+        printerPrefs?.edit()?.putString("kind", kind)?.putString("address", address)?.putString("name", name)?.apply()
+    }
+
+    /**
+     * Portable A4 thermal printers (Phomemo M834 / M832 / M08F / M04...) only print pictures,
+     * so receipts are sent to them as an image instead of text commands.
+     */
+    fun isPagePrinter(deviceName: String?): Boolean =
+        deviceName != null && Regex("(?i)(phomemo|^M83\\d|^M08|^M04)").containsMatchIn(deviceName.trim())
+
+    /** Last Wi-Fi printer address used, to pre-fill the IP box. */
+    fun lastNetworkAddress(): String? =
+        printerPrefs?.takeIf { it.getString("kind", "") in setOf("ipp", "lan") }?.getString("address", null)
+
+    /** Reconnects to the last used printer (called when the app starts). */
+    fun restoreLastPrinter(context: Context) {
+        val prefs = printerPrefs ?: return
+        val kind = prefs.getString("kind", null) ?: return
+        val address = prefs.getString("address", null) ?: return
+        val name = prefs.getString("name", null) ?: address
+        if (isPrinterConnected()) return
+        when (kind) {
+            "ipp", "lan" -> connectToNetworkPrinter(context, address, quiet = true)
+            "bt" -> if (hasPermissions(context) && isBluetoothEnabled()) {
+                connectToDevice(context, BluetoothPrinterDevice(name = name, address = address, isPaired = true), quiet = true)
+            }
+        }
+    }
 
     // Standard SPP UUID for Bluetooth POS Thermal Printers
     private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
@@ -349,7 +384,7 @@ class BluetoothPrinterManager(
      * Connects to a target printer using Native SPP / RFCOMM Socket,
      * or BLE GATT with transparent serial characteristic.
      */
-    fun connectToDevice(context: Context, device: BluetoothPrinterDevice) {
+    fun connectToDevice(context: Context, device: BluetoothPrinterDevice, quiet: Boolean = false) {
         if (!hasPermissions(context)) {
             _connectionStatus.value = PrinterConnectionStatus.Error("Bluetooth permissions missing. Please grant permission.")
             return
@@ -370,9 +405,10 @@ class BluetoothPrinterManager(
                         activeSocket = socket
                         outputStream = socket.outputStream
 
+                        rememberPrinter("bt", device.address, device.name)
                         withContext(Dispatchers.Main) {
                             _connectionStatus.value = PrinterConnectionStatus.Connected(device.name, device.address)
-                            Toast.makeText(context, "Connected to ${device.name} via Bluetooth SPP", Toast.LENGTH_SHORT).show()
+                            if (!quiet) Toast.makeText(context, "Connected to ${device.name} via Bluetooth", Toast.LENGTH_SHORT).show()
                         }
                         return@launch
                     } catch (ioEx: IOException) {
@@ -386,14 +422,12 @@ class BluetoothPrinterManager(
                     }
                 }
 
-                // 3. Virtual Connected Mode for Emulator / Sandbox environments
-                // Allows live testing of full receipt generation, ESC/POS chunking, drawer kick, and UI toggles
-                val virtualStream = ByteArrayOutputStream()
-                outputStream = virtualStream
-
+                // Could not reach the printer: report it honestly instead of pretending to be connected.
                 withContext(Dispatchers.Main) {
-                    _connectionStatus.value = PrinterConnectionStatus.Connected(device.name, device.address)
-                    Toast.makeText(context, "Connected to ${device.name} (Virtual Thermal Stream)", Toast.LENGTH_SHORT).show()
+                    _connectionStatus.value = PrinterConnectionStatus.Error(
+                        "Couldn't connect to ${device.name}. Check it is switched on, charged and near the tablet."
+                    )
+                    if (!quiet) Toast.makeText(context, "Couldn't connect to ${device.name}. Is it switched on?", Toast.LENGTH_LONG).show()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -428,7 +462,12 @@ class BluetoothPrinterManager(
                             }
 
                         gattWriteCharacteristic = writeChar
-                        _connectionStatus.value = PrinterConnectionStatus.Connected(printerDevice.name, printerDevice.address)
+                        if (writeChar != null) {
+                            rememberPrinter("bt", printerDevice.address, printerDevice.name)
+                            _connectionStatus.value = PrinterConnectionStatus.Connected(printerDevice.name, printerDevice.address, PrinterTransport.BLUETOOTH_BLE)
+                        } else {
+                            _connectionStatus.value = PrinterConnectionStatus.Error("${printerDevice.name} is not a supported printer")
+                        }
                     }
                 }
             })
@@ -479,31 +518,67 @@ class BluetoothPrinterManager(
         }
     }
 
-    fun connectToNetworkPrinter(context: Context, ipAddress: String, port: Int = 9100) {
+    /**
+     * Connects to a Wi-Fi printer by IP address. Ordinary office printers (HP, Canon, Epson...)
+     * are detected over IPP and printed to directly; otherwise falls back to raw ESC/POS on port 9100.
+     */
+    fun connectToNetworkPrinter(context: Context, ipAddress: String, port: Int = 9100, quiet: Boolean = false) {
         val cleanIp = ipAddress.trim()
         if (cleanIp.isBlank()) {
-            Toast.makeText(context, "Please enter a valid IP address", Toast.LENGTH_SHORT).show()
+            if (!quiet) Toast.makeText(context, "Please enter a valid IP address", Toast.LENGTH_SHORT).show()
             return
         }
 
         _connectionStatus.value = PrinterConnectionStatus.Connecting("Wi-Fi Printer ($cleanIp)")
 
         managerScope.launch {
+            // 1. Ordinary office printer (IPP / AirPrint)?
+            var ip = cleanIp
+            var ipp = com.example.wireless.IppPrinter.probe(ip)
+            if (ipp.isFailure && quiet) {
+                // Saved printer may have a new address: look for it on the Wi-Fi by name.
+                val savedName = printerPrefs?.getString("name", null).orEmpty()
+                val found = com.example.wireless.IppPrinter.discover(context)
+                val match = found.firstOrNull { savedName.isNotBlank() && (it.first.contains(savedName, true) || savedName.contains(it.first.substringBefore(" [").trim(), true)) }
+                    ?: found.singleOrNull()
+                if (match != null) {
+                    ip = match.second
+                    ipp = com.example.wireless.IppPrinter.probe(ip)
+                }
+            }
+            if (ipp.isSuccess) {
+                val model = ipp.getOrNull() ?: "Wi-Fi Printer"
+                activeWirelessIp = ip
+                activeWirelessPort = 631
+                rememberPrinter("ipp", ip, model)
+                withContext(Dispatchers.Main) {
+                    _connectionStatus.value = PrinterConnectionStatus.Connected(
+                        deviceName = model,
+                        deviceAddress = ip,
+                        transport = PrinterTransport.OFFICE_IPP
+                    )
+                    if (!quiet) Toast.makeText(context, "Connected to $model. Test Print and receipts now print straight to it.", Toast.LENGTH_LONG).show()
+                }
+                return@launch
+            }
+
+            // 2. Raw ESC/POS network receipt printer on port 9100
             val reachability = com.example.wireless.WirelessPrintHelper.testTcpEndpointReachable(cleanIp, port)
             withContext(Dispatchers.Main) {
                 if (reachability.isSuccess) {
                     activeWirelessIp = cleanIp
                     activeWirelessPort = port
+                    rememberPrinter("lan", cleanIp, "Wi-Fi Printer ($cleanIp)")
                     _connectionStatus.value = PrinterConnectionStatus.Connected(
                         deviceName = "Wi-Fi Printer ($cleanIp)",
                         deviceAddress = "$cleanIp:$port",
                         transport = PrinterTransport.WIFI_LAN
                     )
-                    Toast.makeText(context, "Connected to Wireless Printer at $cleanIp:$port", Toast.LENGTH_SHORT).show()
+                    if (!quiet) Toast.makeText(context, "Connected to Wireless Printer at $cleanIp:$port", Toast.LENGTH_SHORT).show()
                 } else {
                     val errMsg = reachability.exceptionOrNull()?.localizedMessage ?: "Connection timed out"
-                    _connectionStatus.value = PrinterConnectionStatus.Error("Unable to connect to $cleanIp:$port ($errMsg)")
-                    Toast.makeText(context, "Could not reach printer at $cleanIp:$port", Toast.LENGTH_LONG).show()
+                    _connectionStatus.value = PrinterConnectionStatus.Error("Unable to connect to $cleanIp ($errMsg)")
+                    if (!quiet) Toast.makeText(context, "Could not reach printer at $cleanIp. Is it switched on and on the same Wi-Fi?", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -607,6 +682,66 @@ class BluetoothPrinterManager(
         }
     }
 
+    private fun usesPagePrinting(status: PrinterConnectionStatus.Connected): Boolean =
+        status.transport == PrinterTransport.OFFICE_IPP || isPagePrinter(status.deviceName)
+
+    /**
+     * Prints the full ELBE docket (plus the Conditions of Hire page for hire orders):
+     * straight to an office Wi-Fi printer over IPP, or as a picture to a Bluetooth page printer (Phomemo).
+     */
+    private fun printDocketPages(
+        context: Context,
+        status: PrinterConnectionStatus.Connected,
+        order: BookingOrder,
+        cartItems: List<com.example.data.model.CartItem>,
+        includeTerms: Boolean,
+        label: String
+    ) {
+        Toast.makeText(context, "$label: printing on ${status.deviceName}...", Toast.LENGTH_SHORT).show()
+        managerScope.launch {
+            val result: Result<Unit> = try {
+                val pageCount = if (includeTerms) 2 else 1
+                val store = order.storeLocation
+                val cashier = order.cashierName
+                if (status.transport == PrinterTransport.OFFICE_IPP) {
+                    val ip = activeWirelessIp ?: status.deviceAddress
+                    val pages = (0 until pageCount).map {
+                        com.example.wireless.DocketRenderer.renderPage(it, 1654, order, cartItems, store, cashier)
+                    }
+                    com.example.wireless.IppPrinter.printPages(ip, pages, "ELBE $label")
+                } else {
+                    val stream = outputStream ?: throw IOException("Printer is not connected")
+                    for (p in 0 until pageCount) {
+                        val page = com.example.wireless.DocketRenderer.renderPage(
+                            p, com.example.wireless.ThermalRasterEncoder.A4_THERMAL_DOTS, order, cartItems, store, cashier
+                        )
+                        val bytes = com.example.wireless.ThermalRasterEncoder.encode(
+                            com.example.wireless.ThermalRasterEncoder.collapseBlankRows(page)
+                        )
+                        bytes.toList().chunked(1024).forEach { chunk ->
+                            stream.write(chunk.toByteArray())
+                            stream.flush()
+                        }
+                    }
+                    Result.success(Unit)
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            withContext(Dispatchers.Main) {
+                if (result.isSuccess) {
+                    Toast.makeText(context, "$label sent to ${status.deviceName}", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(
+                        context,
+                        "$label failed on ${status.deviceName}: ${result.exceptionOrNull()?.localizedMessage ?: "printer not reachable"}. Check it is on and connected.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
     /**
      * Sends a full diagnostic ESC/POS Test Print verifying formatting,
      * column alignment (58mm or 80mm), bold emphasis, paper cut, and cash drawer kick.
@@ -615,6 +750,12 @@ class BluetoothPrinterManager(
         val currentStatus = _connectionStatus.value
         if (currentStatus !is PrinterConnectionStatus.Connected) {
             Toast.makeText(context, "Please connect to a Bluetooth or Wi-Fi Direct printer first", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (usesPagePrinting(currentStatus)) {
+            val testOrder = com.example.wireless.DocketRenderer.buildTestOrder(storeLocation, cashierName, currentStatus.deviceName)
+            printDocketPages(context, currentStatus, testOrder, emptyList(), includeTerms = false, label = "Test print")
             return
         }
 
@@ -655,6 +796,12 @@ class BluetoothPrinterManager(
         val currentStatus = _connectionStatus.value
         if (currentStatus !is PrinterConnectionStatus.Connected) {
             Toast.makeText(context, "Please connect to a Bluetooth or Wi-Fi Direct printer first", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (usesPagePrinting(currentStatus)) {
+            val includeTerms = com.example.wireless.DocketRenderer.orderHasHireItems(order, emptyList())
+            printDocketPages(context, currentStatus, order, emptyList(), includeTerms, label = "Receipt #${order.id}")
             return
         }
 

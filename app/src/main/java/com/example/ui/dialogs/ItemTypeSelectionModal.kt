@@ -144,7 +144,7 @@ fun ItemTypeSelectionModal(
 ) {
     val isAccessory = remember(item) { isAccessoryProduct(item) }
     val isShoesOnly = remember(item) { isShoesProduct(item) }
-    var selectedType by remember(item) { mutableStateOf(if (isAccessory) "Retail" else "Hire") } // "Retail", "Hire", or "Tailor Made"
+    var selectedType by remember(item) { mutableStateOf(if (isAccessory || item.hirePrice <= 0.0) "Retail" else "Hire") } // "Retail", "Hire", or "Tailor Made"
     val showMeasurements = remember(item, selectedType) { shouldShowGarmentMeasurements(item, selectedType) }
 
     var tailorDepositType by remember { mutableStateOf("50_DEPOSIT") } // "50_DEPOSIT" or "FULL_PAYMENT"

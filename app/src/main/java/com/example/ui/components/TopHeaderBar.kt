@@ -253,6 +253,7 @@ fun TopHeaderBar(
                         text = when (connectedStatus?.transport) {
                             com.example.bluetooth.PrinterTransport.WIFI_DIRECT -> "Wi-Fi Direct (Online)"
                             com.example.bluetooth.PrinterTransport.WIFI_LAN -> "Wi-Fi Printer (Online)"
+                            com.example.bluetooth.PrinterTransport.OFFICE_IPP -> "A4 Printer (Online)"
                             com.example.bluetooth.PrinterTransport.BLUETOOTH_SPP,
                             com.example.bluetooth.PrinterTransport.BLUETOOTH_BLE -> "POS Printer (Online)"
                             null -> "POS Printer"
