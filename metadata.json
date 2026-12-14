@@ -1,0 +1,6 @@
+{
+  "name": "ELBE POS",
+  "description": "Luxury Menswear Rental Point of Sale and ERP System for ELBE Menswear",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
